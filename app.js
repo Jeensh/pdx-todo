@@ -219,6 +219,8 @@ function normalize(raw) {
         id: typeof g.id === 'string' ? g.id : uid(),
         name: g.name.slice(0, 40),
         color: /^#[0-9a-fA-F]{6}$/.test(g.color) ? g.color : GROUP_COLORS[groups.length % GROUP_COLORS.length],
+        start: validDateKey(g.start) ? g.start : undefined,   // 그룹 기간(직접 지정, 없으면 자동)
+        end: validDateKey(g.end) ? g.end : undefined,
       });
     }
   }
@@ -916,6 +918,49 @@ function hideGate() { const g = $('folderGate'); if (g) g.hidden = true; }
 
 const groupOf = id => data.groups.find(g => g.id === id) || null;
 
+// 그룹 = 할 일 모음집. 소속 할 일의 진행률과 날짜 범위
+function groupStats(gid) {
+  let total = 0, done = 0, min = null, max = null;
+  for (const t of data.todos) {
+    if (!isTodo(t) || t.groupId !== gid) continue;
+    total++;
+    if (t.done) done++;
+    if (t.date) {
+      if (!min || t.date < min) min = t.date;
+      if (!max || t.date > max) max = t.date;
+    }
+  }
+  return { total, done, min, max, pct: total ? Math.round(done / total * 100) : 0 };
+}
+// 그룹 기간: 직접 지정한 시작/끝 우선, 없으면 소속 할 일 날짜(가장 이른~가장 늦은)로 자동
+function groupRange(g, st) {
+  st = st || groupStats(g.id);
+  let start = g.start || st.min, end = g.end || st.max;
+  if (!start) start = end;
+  if (!end) end = start;
+  if (!start) return null;
+  if (end < start) [start, end] = [end, start];
+  return { start, end, manual: !!(g.start || g.end) };
+}
+function fmtRange(r) { return r.start === r.end ? fmtDateShort(r.start) : `${fmtDateShort(r.start)} – ${fmtDateShort(r.end)}`; }
+function openGroup(gid) {
+  flushPendingEdits();
+  view = { type: 'group', groupId: gid };
+  doneOpen = false;
+  groupPage = { todo: 1, note: 1, meeting: 1 };  // 그룹 진입 시 페이지 초기화
+  groupMeetOpen = false;                          // 회의 섹션 기본 닫힘
+  renderAll();
+}
+function setGroupPeriod(gid, which, value) {
+  const g = groupOf(gid);
+  if (!g) return;
+  if (which === 'auto') { delete g.start; delete g.end; }
+  else if (validDateKey(value)) g[which] = value;
+  else delete g[which];
+  persist();
+  renderAll();
+}
+
 // 뷰에 해당하는 (미완료, 완료, 밀린) 목록
 function itemsForView(v) {
   const tk = todayKey();
@@ -1103,7 +1148,9 @@ function renderSidebar() {
   const savedScroll = wrap.scrollTop;      // 재렌더 시 그룹 목록 스크롤 위치 유지
   wrap.innerHTML = '';
   for (const g of data.groups) {
-    const cnt = data.todos.filter(t => isTodo(t) && !t.done && t.groupId === g.id).length; // 자료 제외, 미완료 할일만
+    const st = groupStats(g.id);
+    const cnt = st.total - st.done; // 자료 제외, 미완료 할일만
+    const rg = groupRange(g, st);
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'nav-item' + (view.type === 'group' && view.groupId === g.id ? ' active' : '');
@@ -1114,9 +1161,11 @@ function renderSidebar() {
       `<span class="g-name"></span>` +
       `<button class="g-edit" title="이름 변경" tabindex="-1">✎</button>` +
       `<button class="g-del" title="그룹 삭제" tabindex="-1">✕</button>` +
-      `<b class="cnt">${cnt || ''}</b>`;
+      `<b class="cnt">${cnt || ''}</b>` +
+      (st.total ? `<span class="g-prog" style="width:${st.pct}%;background:${g.color}"></span>` : '');
     btn.querySelector('.g-name').textContent = g.name;
-    btn.title = g.name; // 이름 길어 잘릴 때 마우스 올리면 전체 표시
+    // 이름 길어 잘릴 때 마우스 올리면 전체 표시 + 진행률·기간
+    btn.title = g.name + (st.total ? ` · ${st.done}/${st.total} 완료` : '') + (rg ? ` · ${fmtRange(rg)}` : '');
     wrap.appendChild(btn);
   }
   wrap.scrollTop = savedScroll;
@@ -1146,7 +1195,8 @@ function viewTitle() {
   if (view.type === 'done') return ['완료됨', ''];
   if (view.type === 'notes') return ['자료', '참고용 메모'];
   const g = groupOf(view.groupId);
-  return [g ? g.name : '그룹', ''];
+  const r = g && groupRange(g);
+  return [g ? g.name : '그룹', r ? fmtRange(r) : ''];
 }
 
 function renderList() {
@@ -1233,6 +1283,27 @@ function renderList() {
       btn.addEventListener('click', onToggle);
       frag.appendChild(btn);
     };
+
+    // 상단 요약: 진행률 + 기간(달력 막대로 표시됨)
+    const g = groupOf(gid);
+    if (g) {
+      const st = groupStats(gid), rg = groupRange(g, st);
+      const sum = document.createElement('div');
+      sum.className = 'gsum';
+      const vS = g.start || (rg ? rg.start : ''), vE = g.end || (rg ? rg.end : '');
+      sum.innerHTML =
+        `<div class="gsum-prog"><div class="gsum-bar"><span style="width:${st.pct}%;background:${g.color}"></span></div>` +
+        `<span class="gsum-txt">${st.total ? `${st.done}/${st.total} 완료 · ${st.pct}%` : '할 일 없음'}</span></div>` +
+        `<div class="gsum-period"><span class="gsum-lbl">기간</span>` +
+        `<input type="date" class="gsum-date${g.start ? '' : ' auto'}" data-gp="start" value="${vS}">` +
+        `<span>~</span>` +
+        `<input type="date" class="gsum-date${g.end ? '' : ' auto'}" data-gp="end" value="${vE}">` +
+        (rg && rg.manual
+          ? `<button type="button" class="gsum-auto" data-gp="auto" title="할 일 날짜에 맞춰 자동으로">자동으로</button>`
+          : `<span class="gsum-hint">${rg ? '할 일 날짜로 자동 설정됨' : '날짜 있는 할 일을 추가하면 달력에 표시돼요'}</span>`) +
+        `</div>`;
+      frag.appendChild(sum);
+    }
 
     const gTodos = data.todos.filter(t => isTodo(t) && !t.done && t.groupId === gid);
     const pinned = gTodos.filter(t => isPinned(t, scope)).sort(byNewest);
@@ -1393,16 +1464,52 @@ function renderCalendar() {
   const firstDow = new Date(calY, calM, 1).getDay();
   const daysInMonth = new Date(calY, calM + 1, 0).getDate();
   const tk = todayKey();
+  const weeks = Math.ceil((firstDow + daysInMonth) / 7);
+  // 칸 i(0부터)의 날짜키 — 앞뒤 빈칸은 이전/다음 달 날짜 (그룹 막대 계산용)
+  const keyAt = i => keyOf(new Date(calY, calM, i - firstDow + 1));
+  const place = (el, i) => { el.style.gridRow = String(Math.floor(i / 7) + 1); el.style.gridColumn = String(i % 7 + 1); };
 
-  for (let i = 0; i < firstDow; i++) {
-    const e = document.createElement('div');
-    e.className = 'cal-cell empty';
-    grid.appendChild(e);
+  // 그룹 막대: 기간(시작~끝)이 있는 그룹을 주 단위 조각으로 나눠 길게 표시
+  const MAX_LANES = 3;
+  const gInfo = data.groups.map(g => {
+    const st = groupStats(g.id), r = groupRange(g, st);
+    return r ? { g, st, r } : null;
+  }).filter(Boolean);
+  const weekLanes = [];   // 주별 사용 줄 수
+  const bars = [];
+  for (let w = 0; w < weeks; w++) {
+    const wa = keyAt(w * 7), wb = keyAt(w * 7 + 6);
+    const segs = gInfo.filter(x => x.r.start <= wb && x.r.end >= wa).map(x => {
+      let c0 = 0, c1 = 6;
+      for (let c = 0; c < 7; c++) { const k = keyAt(w * 7 + c); if (k < x.r.start) c0 = c + 1; if (k > x.r.end && c1 === 6) c1 = c - 1; }
+      return { ...x, c0, c1, contL: x.r.start < wa, contR: x.r.end > wb };
+    }).sort((p, q) => p.c0 - q.c0 || (q.c1 - q.c0) - (p.c1 - p.c0));
+    const laneEnd = [];
+    let hidden = 0;
+    for (const sg of segs) {
+      let lane = laneEnd.findIndex(e => e < sg.c0);
+      if (lane < 0) lane = laneEnd.length;
+      if (lane >= MAX_LANES) { hidden++; continue; }
+      laneEnd[lane] = sg.c1;
+      bars.push({ ...sg, w, lane });
+    }
+    weekLanes[w] = laneEnd.length;
+    if (hidden) bars.push({ more: hidden, w, lane: MAX_LANES - 1 });
   }
 
-  for (let d = 1; d <= daysInMonth; d++) {
+  const total = weeks * 7;
+  for (let i = 0; i < total; i++) {
+    const d = i - firstDow + 1;
+    const lanes = weekLanes[Math.floor(i / 7)] || 0;
+    if (d < 1 || d > daysInMonth) {
+      const e = document.createElement('div');
+      e.className = 'cal-cell empty';
+      place(e, i);
+      grid.appendChild(e);
+      continue;
+    }
     const dk = `${calY}-${pad(calM + 1)}-${pad(d)}`;
-    const dow = (firstDow + d - 1) % 7;
+    const dow = i % 7;
     const dayItems = byDay[dk] || [];
     const meetings = dayItems.filter(isMeeting).sort(byTime);
     const todos = dayItems.filter(isTodo).sort((a, b) => a.created.localeCompare(b.created));
@@ -1416,12 +1523,14 @@ function renderCalendar() {
       + (dk === tk ? ' today' : '')
       + (isVac ? ' vac' : '');
     cell.dataset.day = dk;
+    place(cell, i);
+    if (lanes) cell.style.setProperty('--lanes', lanes); // 그룹 막대 자리만큼 칩을 아래로
 
     let html = `<div class="cal-daynum"><span>${d}</span>` +
       `<button class="cal-add" data-add="${dk}" title="이 날 할 일 추가" tabindex="-1">＋</button></div>`;
     html += '<div class="cal-chips">';
     if (isVac) html += `<span class="cal-vac">🏖 ${escapeText(vacItem.title || '휴가')}</span>`;
-    const MAX = 4;
+    const MAX = Math.max(1, 4 - lanes);
     ordered.slice(0, MAX).forEach(t => {
       const mtg = isMeeting(t);
       const g = groupOf(t.groupId);
@@ -1440,12 +1549,31 @@ function renderCalendar() {
     grid.appendChild(cell);
   }
 
-  const used = firstDow + daysInMonth;
-  const trailing = (7 - (used % 7)) % 7;
-  for (let i = 0; i < trailing; i++) {
-    const e = document.createElement('div');
-    e.className = 'cal-cell empty';
-    grid.appendChild(e);
+  // 그룹 막대는 칸 위에 겹쳐 그린다 (같은 grid 위치 지정)
+  for (const b of bars) {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.style.gridRow = String(b.w + 1);
+    el.style.setProperty('--lane', b.lane);
+    if (b.more) {
+      el.className = 'cal-gbar more';
+      el.style.gridColumn = '7';
+      el.textContent = `+${b.more}`;
+      el.title = `그룹 ${b.more}개 더`;
+      el.disabled = true;
+      grid.appendChild(el);
+      continue;
+    }
+    const { g, st, r } = b;
+    const allDone = st.total > 0 && st.done === st.total;
+    el.className = 'cal-gbar' + (b.contL ? ' cont-l' : '') + (b.contR ? ' cont-r' : '') + (allDone ? ' done' : '');
+    el.dataset.group = g.id;
+    el.style.gridColumn = `${b.c0 + 1} / ${b.c1 + 2}`;
+    el.style.setProperty('--gc', g.color);
+    el.title = `${g.name} · ${fmtRange(r)}` + (st.total ? ` · ${st.done}/${st.total} 완료` : '');
+    el.innerHTML = `<span class="gbar-t"></span>` + (st.total ? `<span class="gbar-p">${allDone ? '✓' : `${st.done}/${st.total}`}</span>` : '');
+    el.querySelector('.gbar-t').textContent = g.name;
+    grid.appendChild(el);
   }
 
   host.appendChild(grid);
@@ -3004,12 +3132,7 @@ function bindEvents() {
     if (!item) return;
     if (editBtn) { renameGroupInline(item); return; }
     if (del) { deleteGroup(item.dataset.group); return; }
-    flushPendingEdits();
-    view = { type: 'group', groupId: item.dataset.group };
-    doneOpen = false;
-    groupPage = { todo: 1, note: 1, meeting: 1 };  // 그룹 진입 시 페이지 초기화
-    groupMeetOpen = false;                          // 회의 섹션 기본 닫힘
-    renderAll();
+    openGroup(item.dataset.group);
   });
 
   $('btnAddGroup').addEventListener('click', addGroupInline);
@@ -3071,7 +3194,7 @@ function bindEvents() {
   // 달력에서 여러 날 드래그 선택 → 휴가 모달
   $('todoList').addEventListener('mousedown', e => {
     if (view.type !== 'calendar' || e.button !== 0) return;
-    if (e.target.closest('.cal-chip, [data-add], [data-cal]')) return;
+    if (e.target.closest('.cal-chip, .cal-gbar, [data-add], [data-cal]')) return;
     const cell = e.target.closest('.cal-cell[data-day]');
     if (!cell) return;
     calSel = { start: cell.dataset.day, cur: cell.dataset.day, x: e.clientX, y: e.clientY, dragging: false };
@@ -3208,12 +3331,16 @@ function bindEvents() {
       }
       const add = e.target.closest('[data-add]');
       if (add) { addTodoOnDate(add.dataset.add); return; } // ＋ 버튼 → 그 날 추가
+      const gbar = e.target.closest('.cal-gbar');
+      if (gbar) { openGroup(gbar.dataset.group); return; } // 그룹 막대 → 그 그룹(할 일 모음)으로
       const chip = e.target.closest('.cal-chip');
       if (chip) { selectTodo(chip.dataset.id); return; }
       const cell = e.target.closest('.cal-cell:not(.empty)');
       if (cell && cell.dataset.day) { openDate(cell.dataset.day); return; } // 셀 클릭 → 그 날짜 목록으로 이동
       return;
     }
+    const gpAuto = e.target.closest('.gsum-auto');
+    if (gpAuto && view.type === 'group') { setGroupPeriod(view.groupId, 'auto'); return; }
     const row = e.target.closest('.todo-row');
     if (!row) return;
     if (e.target.closest('.row-pin')) { togglePin(row.dataset.id); return; }
@@ -3234,6 +3361,7 @@ function bindEvents() {
 
   // 검색 결과 필터(그룹/완료) — 위임
   $('todoList').addEventListener('change', e => {
+    if (e.target.dataset && e.target.dataset.gp && view.type === 'group') { setGroupPeriod(view.groupId, e.target.dataset.gp, e.target.value); return; }
     if (e.target.id === 'sfGroup') { search.group = e.target.value; rerunSearch(); }
     else if (e.target.id === 'sfDone') { search.includeDone = e.target.checked; rerunSearch(); }
   });

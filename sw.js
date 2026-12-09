@@ -3,7 +3,7 @@
 // 주의: 메모 데이터는 여기서 캐시하지 않는다. 데이터는 File System Access로
 //       사용자가 고른 로컬 폴더에만 저장되며, 네트워크/캐시를 거치지 않는다.
 
-const CACHE = 'todomemo-v1';
+const CACHE = 'todomemo-v2';
 const ASSETS = [
   './',
   './index.html',
